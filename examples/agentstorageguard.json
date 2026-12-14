@@ -1,0 +1,13 @@
+{
+  "directories": {
+    "build": "12 GiB",
+    ".cache": "6 GiB",
+    "out/generated": "2 GiB"
+  },
+  "total_limit": "16 GiB",
+  "min_free": "4 GiB",
+  "poll_seconds": 1,
+  "build_commands": [
+    ["cmake"], ["ninja"], ["make"], ["cargo", "build"], ["npm", "run", "build"]
+  ]
+}
