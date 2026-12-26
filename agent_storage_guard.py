@@ -2,7 +2,6 @@
 """A non-deleting workspace storage guard for Linux and other POSIX builds."""
 import argparse
 import json
-import math
 import os
 import re
 import shlex
@@ -11,9 +10,11 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path, PurePosixPath
 
+API_VERSION = 1
 CONFIG = ".agentstorageguard.json"
 STOPPED = 73
 UNITS = {unit: 1024**i for i, unit in enumerate(("B", "KiB", "MiB", "GiB", "TiB"))}
@@ -54,13 +55,23 @@ def unique_object(pairs):
     return result
 
 
-def policy_at(root):
-    path = root / CONFIG
+def policy_at(root, path=None):
+    path = root / CONFIG if path is None else Path(path)
     if path.is_symlink() or not path.is_file():
-        raise ValueError(f"Expected a regular {CONFIG} in {root}")
+        raise ValueError(f"Expected a regular policy file: {path}")
     with path.open(encoding="utf-8") as source:
-        raw = json.load(source, object_pairs_hook=unique_object)
-    allowed = {"directories", "total_limit", "min_free", "poll_seconds", "build_commands"}
+        return parse_policy(json.load(source, object_pairs_hook=unique_object))
+
+
+def validate_interval(interval):
+    if type(interval) not in (int, float) or not 0.05 <= interval <= 30:
+        raise ValueError("poll_seconds must be between 0.05 and 30")
+
+
+def parse_policy(raw):
+    """Validate both file policies and settings supplied by a project adapter."""
+    allowed = {"directories", "total_limit", "min_free", "min_available_memory",
+               "hardlink_scope", "poll_seconds", "build_commands"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise ValueError("Unexpected policy field; see the example configuration")
     specs = raw.get("directories")
@@ -68,6 +79,8 @@ def policy_at(root):
         raise ValueError("Configure at least one directory")
     limits = {}
     for name, limit in specs.items():
+        if not isinstance(name, str) or "\x00" in name:
+            raise ValueError("Directory names must be valid strings")
         parts = PurePosixPath(name)
         if not parts.parts or parts.is_absolute() or ".." in parts.parts or name != parts.as_posix():
             raise ValueError(f"Directory must be a normal relative path: {name!r}")
@@ -75,8 +88,10 @@ def policy_at(root):
             raise ValueError(f"Directory budgets cannot overlap: {name!r}")
         limits[parts] = byte_count(limit)
     interval = raw.get("poll_seconds", 1.0)
-    if type(interval) not in (int, float) or not math.isfinite(interval) or not 0.05 <= interval <= 30:
-        raise ValueError("poll_seconds must be between 0.05 and 30")
+    validate_interval(interval)
+    scope = raw.get("hardlink_scope", "workspace")
+    if scope not in ("workspace", "directory"):
+        raise ValueError("hardlink_scope must be workspace or directory")
     commands = raw.get("build_commands", DEFAULT_COMMANDS)
     if not isinstance(commands, list) or any(
         not isinstance(prefix, list) or not prefix
@@ -88,6 +103,8 @@ def policy_at(root):
         "limits": limits,
         "total": byte_count(raw["total_limit"]) if "total_limit" in raw else None,
         "free": byte_count(raw.get("min_free", 0), allow_zero=True),
+        "memory": byte_count(raw.get("min_available_memory", 0), allow_zero=True),
+        "hardlink_scope": scope,
         "interval": interval,
         "commands": commands,
     }
@@ -141,6 +158,30 @@ def disk_usage(root, directory, device, shared):
     return directory_usage, counted_shared
 
 
+def usage(path):
+    """Allocated bytes for an independent capture, including its root directory."""
+    path = Path(path).absolute()
+    if not path.name:
+        raise ValueError("An output directory is required")
+    parent = path.parent.resolve()
+    try:
+        device = parent.stat().st_dev
+    except FileNotFoundError:
+        return 0
+    return disk_usage(parent, PurePosixPath(path.name), device, set())[0]
+
+
+def available_memory():
+    """Linux host MemAvailable, including reclaimable cache. No guessed fallback."""
+    if not sys.platform.startswith("linux"):
+        raise ValueError("min_available_memory requires Linux MemAvailable")
+    for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+        match = re.fullmatch(r"MemAvailable:\s+([0-9]+)\s+kB", line)
+        if match:
+            return int(match[1]) * 1024
+    raise ValueError("Cannot read MemAvailable from /proc/meminfo")
+
+
 def snapshot(root, policy):
     totals = {}
     shared = set()
@@ -149,7 +190,7 @@ def snapshot(root, policy):
     problems = []
     for name, limit in policy["limits"].items():
         allocated, shared_addition = disk_usage(root, name, device, shared)
-        combined += shared_addition
+        combined += allocated if policy["hardlink_scope"] == "directory" else shared_addition
         totals[str(name)] = {"used_bytes": allocated, "limit_bytes": limit}
         if allocated >= limit:
             problems.append(f"{name}: {human(allocated)} used / {human(limit)} limit")
@@ -158,7 +199,7 @@ def snapshot(root, policy):
     free = shutil.disk_usage(root).free
     if free < policy["free"]:
         problems.append(f"Free space: {human(free)} remaining / {human(policy['free'])} reserve")
-    return {
+    result = {
         "directories": totals,
         "total_used_bytes": combined,
         "total_limit_bytes": policy["total"],
@@ -166,6 +207,13 @@ def snapshot(root, policy):
         "min_free_bytes": policy["free"],
         "violations": problems,
     }
+    if policy["memory"]:
+        available = available_memory()
+        result["available_memory_bytes"] = available
+        result["min_available_memory_bytes"] = policy["memory"]
+        if available < policy["memory"]:
+            problems.append(f"Available memory: {human(available)} / {human(policy['memory'])} reserve")
+    return result
 
 
 def stop_group(process, grace=1.0):
@@ -192,30 +240,79 @@ def stop_group(process, grace=1.0):
     process.wait()
 
 
-def guarded_run(root, policy, command):
+class Interrupted(KeyboardInterrupt):
+    def __init__(self, signum):
+        super().__init__(f"received signal {signum}")
+        self.signum = signum
+
+
+def supervise(command, check, interval, *, cwd=None, grace=1.0):
+    """Check must raise to refuse work. Return the foreground child's raw status."""
     if os.name != "posix":
         raise ValueError("'run' requires POSIX process groups; Windows build supervision is not implemented")
-    before = snapshot(root, policy)
-    if before["violations"]:
-        return tell_stopped(before, "Build not started")
-    process = subprocess.Popen(command, start_new_session=True)
+    validate_interval(interval)
+    pending = None
+    previous = {}
+
+    def request_stop(signum, frame):
+        # A signal during Popen or cleanup must not strand a new session.
+        nonlocal pending
+        pending = signum
+
+    def checkpoint():
+        if pending:
+            raise Interrupted(pending)
+        check()
+        if pending:
+            raise Interrupted(pending)
+
     try:
-        while True:
-            try:
-                code = process.wait(timeout=policy["interval"])
-            except subprocess.TimeoutExpired:
-                code = None
-            status = snapshot(root, policy)
-            if status["violations"]:
-                stop_group(process)
-                return tell_stopped(status, "Build stopped or rejected")
-            if code is not None:
-                # Do not leave detached build helpers in the guarded job's group.
-                stop_group(process, grace=0.1)
-                return code if code >= 0 else 128 - code
-    except BaseException:
-        stop_group(process)
-        raise
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous[sig] = signal.signal(sig, request_stop)
+        checkpoint()
+        process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
+        try:
+            next_scan = time.monotonic() + interval
+            while process.poll() is None:
+                if pending:
+                    raise Interrupted(pending)
+                remaining = next_scan - time.monotonic()
+                if remaining <= 0:
+                    checkpoint()
+                    next_scan = time.monotonic() + interval
+                    continue
+                try:
+                    process.wait(timeout=min(remaining, 0.2))
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            stop_group(process, grace=grace if process.poll() is None else 0.1)
+        # Include writes from short jobs and from helpers while they shut down.
+        checkpoint()
+        return process.returncode
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+class BudgetExceeded(ValueError):
+    pass
+
+
+def guarded_run(root, policy, command):
+    def check():
+        status = snapshot(root, policy)
+        if status["violations"]:
+            raise BudgetExceeded(status)
+
+    try:
+        code = supervise(command, check, policy["interval"])
+        return code if code >= 0 else 128 - code
+    except BudgetExceeded as error:
+        return tell_stopped(error.args[0], "Build stopped or rejected")
+    except Interrupted as error:
+        return 128 + error.signum
 
 
 def tell_stopped(status, prefix):
@@ -267,6 +364,7 @@ def hook():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help=f"Workspace containing {CONFIG} (default: nearest parent)")
+    parser.add_argument("--policy", type=Path, help="Use an external policy file with an explicit --root")
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("check", help="report configured budgets as JSON")
     run = subparsers.add_parser("run", help="check and supervise one foreground command")
@@ -274,12 +372,14 @@ def main():
     subparsers.add_parser("hook", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
+        if args.policy and (not args.root or args.action == "hook"):
+            parser.error("--policy requires --root and check or run")
         if args.action == "hook":
             return hook()
         root = args.root.resolve(strict=True) if args.root else nearest_root(Path.cwd())
         if root is None or not Path.cwd().resolve().is_relative_to(root):
             raise ValueError("Run inside a configured workspace (see the example configuration)")
-        policy = policy_at(root)
+        policy = policy_at(root, args.policy)
         if args.action == "check":
             status = snapshot(root, policy)
             print(json.dumps(status, indent=2))

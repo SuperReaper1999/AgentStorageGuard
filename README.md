@@ -27,12 +27,16 @@ otherwise run returns the child's exit code (or 2 for a guard setup error).
 | directories | Required: non-overlapping relative directories and their limits. |
 | total_limit | Optional: combined cap for all those directories. |
 | min_free | Optional: reserve for the filesystem containing the workspace. |
+| min_available_memory | Optional: Linux host memory reserve using MemAvailable. |
+| hardlink_scope | Optional: `workspace` (default) or `directory` for the combined cap. |
 | poll_seconds | Time between scans during a guarded command (default 1 second). |
 | build_commands | Optional: argument prefixes the agent hooks redirect to the guard. |
 
 Sizes are bytes as integers or strings such as "8 GiB". The guard measures
-allocated blocks where available. Hard-linked files count once in the shared
-total. Nested symlinks are not counted as their targets, and configured roots
+allocated blocks where available. The default counts a hard-linked file once
+in the shared total. Use `"hardlink_scope": "directory"` for policies that sum independent
+directory budgets. Links within a single directory budget always count once.
+Nested symlinks are counted without following their targets. Configured roots
 cannot use symlinks or cross filesystems.
 
 Concurrent agents using the same workspace see the same on-disk totals. They
@@ -40,6 +44,43 @@ do not receive reservations or separate slices. If several builds cross a
 shared budget, each guarded job may stop. Put independent worktrees under an
 explicit common policy if you want their outputs checked together; separate
 policies do not automatically share a total.
+
+## Shared development machines
+
+Keep a policy outside the project by passing both options explicitly.
+Directory names are relative to the workspace. Stay inside that workspace
+to preserve the child command's working directory. A missing or invalid file
+stops the command. No policy is fetched or installed by a hook.
+
+    GUARD=/path/to/AgentStorageGuard/agent_storage_guard.py
+    POLICY="$HOME/.config/agent-storage-guard/example.json"
+    ROOT="$PWD"
+    python3 "$GUARD" --root "$ROOT" --policy "$POLICY" check
+    python3 "$GUARD" --root "$ROOT" --policy "$POLICY" run -- make
+
+Set `"min_available_memory": "4 GiB"` for a Linux workstation that needs
+memory left for the desktop. The check requires a usable
+`/proc/meminfo` MemAvailable entry. This host-wide reading can include
+unrelated applications and does not measure cgroup headroom. It creates
+no reservation. Use application-specific limits as well. Run checks on
+the host for host outputs.
+
+On Linux, sending INT, TERM or HUP to the command-line supervisor stops
+its own job group. A final scan includes files written during normal job
+shutdown. Jobs that leave the group, including independently launched
+daemons, require separate supervision.
+
+### Python adapters
+
+API version 1 exposes `parse_policy(mapping)`, `snapshot(root, policy)`,
+`usage(output_directory)` and `supervise(argv, check, interval, cwd=...)`.
+Use a resolved Path for the root. Check for a nonempty `violations` list
+in each snapshot. The callback **must raise** to prevent launch or stop the
+job. It runs before launch, during the run and after normal cleanup. The
+supervisor returns the raw subprocess status so an adapter can preserve
+the caller's exit convention. Signal handling requires the main thread.
+Keep the project policy as the single source of budgets and pin the
+reviewed module in deployments.
 
 ## Codex and Claude Code
 
@@ -81,7 +122,8 @@ network access, auto-cleanup, or privilege escalation in the guard.
 
 Includes concurrent builds crossing a shared cap, source preservation,
 termination of a descendant that ignores SIGTERM, free-space checks,
-hard links, invalid paths, and hook responses for both clients.
+memory pressure, hard links, external policies, cancellation, invalid paths,
+and hook responses for both clients.
 
 MIT licensed. Inspired by the workspace guard in
 [Project Judas](https://github.com/SuperReaper1999/Project-Judas).

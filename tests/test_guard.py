@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import signal
@@ -7,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import agent_storage_guard as guard
 
@@ -167,6 +169,151 @@ time.sleep(4)
         time.sleep(1)
         self.assertFalse((self.root / "escaped-marker").exists())
         self.assertEqual((self.root / "build/out").stat().st_size, 32000)
+
+    def test_external_policy_is_explicit_and_keeps_caller_cwd(self):
+        folder = self.root / "sub folder"
+        folder.mkdir()
+        policy = self.root / "external file.json"
+        policy.write_text('{"directories":{"cache":"40 KiB"}}')
+        options = ["--root", str(self.root), "--policy", str(policy)]
+        out = self.cli(*options, "check", cwd=folder)
+        self.assertEqual(set(json.loads(out.stdout)["directories"]), {"cache"})
+        job = self.cli(*options, "run", "--", sys.executable, "-c", "import os; print(os.getcwd())", cwd=folder)
+        self.assertEqual(job.stdout.strip(), str(folder))
+        self.assertEqual(self.cli("--policy", str(policy), "check").returncode, 2)
+        self.assertEqual(self.cli(*options, "check", cwd=self.root.parent).returncode, 2)
+        policy.unlink()
+        self.assertEqual(self.cli(*options, "check").returncode, 2)
+        policy.symlink_to(self.root / guard.CONFIG)
+        self.assertEqual(self.cli(*options, "check").returncode, 2)
+
+    def test_directory_hardlink_scope_and_exact_total(self):
+        a = self.contents("a/output", 9000)
+        os.link(a, self.root / "a/alias")
+        (self.root / "b").mkdir()
+        os.link(a, self.root / "b/alias")
+        size = guard.usage(self.root / "a") + guard.usage(self.root / "b")
+        policy = {"directories": {"a": "1 MiB", "b": "1 MiB"}, "total_limit": size}
+        self.assertEqual(guard.usage(self.root / "absent"), 0)
+        self.assertEqual(guard.usage(self.root / "a"), (a.stat().st_blocks + a.parent.stat().st_blocks) * 512)
+        shared = guard.snapshot(self.root, guard.parse_policy(policy))
+        self.assertEqual(shared["total_used_bytes"], size - a.stat().st_blocks * 512)
+        self.assertFalse(shared["violations"])
+        self.set_policy(dict(policy, hardlink_scope="directory"))
+        r = self.cli("check")
+        self.assertEqual(r.returncode, 73)
+        self.assertEqual(json.loads(r.stdout)["total_used_bytes"], size)
+        self.assertEqual(a.read_bytes(), b"x" * 9000)
+        with self.assertRaises(ValueError):
+            guard.parse_policy(dict(policy, hardlink_scope="typo"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux memory reserve")
+    def test_memory_reserve_refuses_launch_and_never_guesses(self):
+        self.set_policy({"directories": {"build": LIMIT}, "min_available_memory": "999 TiB"})
+        status = self.cli("check")
+        self.assertEqual(status.returncode, 73)
+        self.assertGreater(json.loads(status.stdout)["available_memory_bytes"], 0)
+        result = self.cli("run", "--", sys.executable, "-c", "print('launched')")
+        self.assertEqual(result.returncode, 73)
+        self.assertNotIn("launched", result.stdout)
+        self.assertIn("Available memory", result.stderr)
+        with patch.object(Path, "read_text", return_value="MemFree: 1000000 kB"):
+            with self.assertRaisesRegex(ValueError, "MemAvailable"):
+                guard.available_memory()
+        with self.assertRaises(ValueError):
+            guard.parse_policy({"directories": {"build": LIMIT}, "min_available_memory": True})
+
+    def test_reserve_drop_stops_running_job_without_filling_machine(self):
+        policy = guard.parse_policy({"directories": {"build": LIMIT}, "poll_seconds": 0.05,
+                                     "min_available_memory": "4 GiB"})
+        ready = self.root / "ready"
+        command = [sys.executable, "-c",
+                   "import time,sys; from pathlib import Path; "
+                   "Path(sys.argv[1]).touch(); time.sleep(2); Path(sys.argv[2]).touch()",
+                   ready, self.root / "overrun"]
+        with patch.object(guard, "available_memory", side_effect=lambda: 0 if ready.exists() else 5 << 30), \
+             patch("sys.stderr", new_callable=io.StringIO) as log:
+            self.assertEqual(guard.guarded_run(self.root, policy, command), guard.STOPPED)
+        self.assertIn("Available memory", log.getvalue())
+        self.assertTrue(ready.exists())
+        self.assertFalse((self.root / "overrun").exists())
+
+    def test_unreadable_directory_fails_before_spawn(self):
+        # Simulate EACCES even if CI has elevated read access.
+        (self.root / "build").mkdir()
+        with patch.object(os, "scandir", side_effect=PermissionError("unreadable")), \
+             patch.object(subprocess, "Popen") as popen:
+            with self.assertRaises(PermissionError):
+                guard.guarded_run(self.root, guard.policy_at(self.root), ["must-never-start"])
+            popen.assert_not_called()
+
+    def test_post_exit_and_signal_status(self):
+        self.set_policy({"directories": {"build": LIMIT}, "poll_seconds": 30})
+        status = self.cli("run", "--", sys.executable, "-c",
+                          "import os,signal; os.kill(os.getpid(),signal.SIGTERM)")
+        self.assertEqual(status.returncode, 128 + signal.SIGTERM)
+        quick = self.cli("run", "--", sys.executable, "-c",
+                         "from pathlib import Path; Path('build').mkdir(); "
+                         "Path('build/out').write_bytes(b'x'*49000)")
+        self.assertEqual(quick.returncode, 73)
+        self.assertEqual((self.root / "build/out").stat().st_size, 49000)
+
+    def test_cancel_wrapper_stops_child_even_with_long_poll(self):
+        self.set_policy({"directories": {"out": LIMIT}, "poll_seconds": 30})
+        child = ("from pathlib import Path; import time; Path('ready').touch(); "
+                 "time.sleep(2); Path('escaped').touch()")
+        p = subprocess.Popen([sys.executable, SCRIPT, "run", "--", sys.executable, "-c", child],
+                             cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 4
+            while not (self.root / "ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / "ready").exists())
+            p.terminate()
+            # communicate waits on the child's inherited pipes as well.
+            p.communicate(timeout=4)
+            self.assertEqual(p.returncode, 128 + signal.SIGTERM)
+            self.assertFalse((self.root / "escaped").exists())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=4)
+
+    def test_shutdown_write_cannot_escape_the_final_check(self):
+        self.set_policy({"directories": {"build": LIMIT}, "poll_seconds": 30})
+        worker = """import signal,time,sys
+from pathlib import Path
+def finish(*args):
+    Path('build/last').write_bytes(b'x'*32768)
+    sys.exit(0)
+signal.signal(signal.SIGTERM,finish)
+Path('ready').touch()
+time.sleep(3)
+"""
+        job = """import subprocess,sys,time
+from pathlib import Path
+Path('build').mkdir()
+subprocess.Popen([sys.executable, '-c',sys.argv[1]])
+deadline = time.monotonic()+2
+while not Path('ready').exists() and time.monotonic()<deadline: time.sleep(.01)
+"""
+        r = self.cli("run", "--", sys.executable, "-c", job, worker)
+        self.assertEqual(r.returncode, 73, r.stderr)
+        self.assertEqual((self.root / "build/last").stat().st_size, 32768)
+
+    def test_adapter_raw_status_preflight_and_restored_handlers(self):
+        saved = signal.getsignal(signal.SIGTERM)
+        seen = []
+        def check():
+            seen.append("check")
+
+        code = guard.supervise([sys.executable, "-c", "import os,signal; os.kill(os.getpid(),15)"],
+                               check, 30, cwd=self.root)
+        self.assertEqual(code, -signal.SIGTERM)
+        self.assertEqual(seen, ["check", "check"])
+        with self.assertRaises(FileNotFoundError):
+            guard.supervise(["/not-an-executable/guard-test"], check, 1)
+        self.assertIs(signal.getsignal(signal.SIGTERM), saved)
 
     def test_hook_events_and_both_bash_names(self):
         for event in ("SessionStart", "SubagentStart"):
